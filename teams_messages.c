@@ -271,6 +271,7 @@ static void
 process_message_resource(TeamsAccount *sa, JsonObject *resource)
 {
 	const gchar *clientmessageid = NULL;
+	gchar clientmessageid_buf[32];  /* used when Teams sends clientmessageid as an integer */
 	const gchar *skypeeditedid = NULL;
 	const gchar *messagetype = json_object_get_string_member(resource, "messagetype");
 	const gchar *from = json_object_get_string_member(resource, "from");
@@ -283,16 +284,30 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 	gchar *convname = NULL;
 	const gchar *chatname = NULL;
 	JsonObject *properties = NULL;
-	
+
 	g_return_if_fail(messagetype != NULL);
-	
+
 	messagetype_parts = g_strsplit(messagetype, "/", -1);
-	
-	if (json_object_has_member(resource, "clientmessageid"))
-		clientmessageid = json_object_get_string_member(resource, "clientmessageid");
-	
-	if (clientmessageid && *clientmessageid && g_hash_table_remove(sa->sent_messages_hash, clientmessageid)) {
-		// We sent this message from here already
+
+	if (json_object_has_member(resource, "clientmessageid")) {
+		JsonNode *node = json_object_get_member(resource, "clientmessageid");
+		if (json_node_get_node_type(node) == JSON_NODE_VALUE) {
+			if (json_node_get_value_type(node) == G_TYPE_STRING) {
+				clientmessageid = json_node_get_string(node);
+			} else {
+				/* Teams sometimes sends clientmessageid as a JSON integer */
+				g_snprintf(clientmessageid_buf, sizeof(clientmessageid_buf),
+				           "%" G_GINT64_FORMAT, json_node_get_int(node));
+				clientmessageid = clientmessageid_buf;
+			}
+		}
+	}
+
+	if (clientmessageid && *clientmessageid && g_hash_table_contains(sa->sent_messages_hash, clientmessageid)) {
+		/* We sent this message from this session — suppress the echo.
+		 * Use contains() not remove() so that duplicate deliveries (trouter
+		 * notification + history fetch arriving close together) are both
+		 * suppressed.  The hash is cleared on disconnect. */
 		g_strfreev(messagetype_parts);
 		return;
 	}
@@ -1272,6 +1287,7 @@ process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 			}
 		}
 	}
+
 }
 
 static void
