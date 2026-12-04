@@ -8,4 +8,5 @@ libteams-personal.dll
 *.txt
 *.xml
 *.deb
-results/
+results/icons/
+libjson-glib-1.0.dll
