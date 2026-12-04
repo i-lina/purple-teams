@@ -3,6 +3,8 @@ libteams-personal.so
 build/
 libteams.dll
 libteams-personal.dll
+libjson-glib-1.0.dll
+icons/
 *.chls
 *.json
 *.txt
