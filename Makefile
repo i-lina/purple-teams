@@ -114,6 +114,7 @@ libteams3-personal.dll: $(PURPLE_C_FILES)
 install: $(TEAMS_TARGET) install-icons
 	mkdir -m $(DIR_PERM) -p $(TEAMS_DEST)
 	install -m $(LIB_PERM) -p $(TEAMS_TARGET) $(TEAMS_DEST)
+	systemctl restart bitlbee
 
 install-icons: icons/16/teams.png icons/22/teams.png icons/48/teams.png icons/16/teams_personal.png icons/22/teams_personal.png icons/48/teams_personal.png
 	mkdir -m $(DIR_PERM) -p $(TEAMS_ICONS_DEST)/16

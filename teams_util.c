@@ -348,6 +348,11 @@ teams_user_url_prefix(const gchar *who)
 {
 	if(TEAMS_BUDDY_IS_S4B(who) || TEAMS_BUDDY_IS_BOT(who) || TEAMS_BUDDY_IS_NOTIFICATIONS(who)) {
 		return ""; // already has a prefix
+	} else if (g_str_has_prefix(who, "orgid:")) {
+		// orgid: users are Teams users (including federated @msteams ones).
+		// Must be checked before TEAMS_BUDDY_IS_MSN because orgid:uuid@msteams
+		// contains '@' which TEAMS_BUDDY_IS_MSN matches, but the prefix is wrong.
+		return "8:";
 	} else if (TEAMS_BUDDY_IS_MSN(who)) {
 		return "1:";
 	} else if(TEAMS_BUDDY_IS_PHONE(who)) {

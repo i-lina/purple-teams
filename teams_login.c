@@ -19,6 +19,8 @@
 #include "teams_login.h"
 #include "teams_util.h"
 #include "http.h"
+#include <pwd.h>
+#include <time.h>
 
 
 #define TEAMS_GUID_REGEX_PATTERN "^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$"
@@ -83,6 +85,13 @@ static bitlbee_im_connection *(*bitlbee_purple_ic_by_pa)(PurpleAccount *);
 static int (*bitlbee_set_setstr)(gpointer *, const char *, const char *);
 static gboolean bitlbee_password_funcs_loaded = FALSE;
 
+static gboolean
+teams_ui_is_bitlbee(void)
+{
+	const gchar *ui = purple_core_get_ui();
+	return g_strcmp0(ui, "BitlBee") == 0 || g_strcmp0(ui, "bitlbee") == 0;
+}
+
 #ifdef _WIN32
 #ifndef dlerror
 static gchar *last_dlopen_error = NULL;
@@ -127,7 +136,7 @@ teams_save_refresh_token_password(PurpleAccount *account, const gchar *password)
 {
 	purple_account_set_password(account, password, NULL, NULL);
 	
-	if (g_strcmp0(purple_core_get_ui(), "BitlBee") == 0) {
+	if (teams_ui_is_bitlbee()) {
 		save_bitlbee_password(account, password);
 	}
 }
@@ -295,6 +304,7 @@ teams_oauth_refreshed_skypetoken_access(PurpleHttpConnection *http_conn, PurpleH
 	}
 }
 
+
 static void
 teams_oauth_with_code_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
 {
@@ -320,7 +330,7 @@ teams_oauth_with_code_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *re
 				g_free(sa->refresh_token);
 			}
 			sa->refresh_token = g_strdup(json_object_get_string_member(obj, "refresh_token"));
-		
+
 			purple_account_set_remember_password(account, TRUE);
 			teams_save_refresh_token_password(account, sa->refresh_token);
 		}
@@ -328,21 +338,28 @@ teams_oauth_with_code_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *re
 		if (obj != NULL) {
 			if (json_object_has_member(obj, "error")) {
 				const gchar *error = json_object_get_string_member(obj, "error");
-				if (g_strcmp0(error, "invalid_grant") == 0 || g_strcmp0(error, "interaction_required") == 0) {
+				if (g_strcmp0(error, "interaction_required") == 0 ||
+				    g_strcmp0(error, "invalid_grant") == 0) {
+					// OAuth refresh rejected — CA policy likely requires WAM/PRT.
+					// Try WAM broker immediately.
 					teams_save_refresh_token_password(sa->account, NULL);
-					purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
-						json_object_get_string_member(obj, "error_description"));
+					purple_debug_info("teams",
+					    "OAuth refresh failed (%s), trying WAM broker\n", error);
+					json_object_unref(obj);
+					teams_do_wam_login(sa);
+					return;
 				} else {
 					purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_AUTHENTICATION_FAILED,
 						json_object_get_string_member(obj, "error_description"));
 				}
 			} else {
-				purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_AUTHENTICATION_FAILED, 
+				purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_AUTHENTICATION_FAILED,
 					_("Invalid response"));
 			}
+		} else {
+			purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
+				_("Invalid response"));
 		}
-		purple_connection_error(sa->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
-			_("Invalid response"));
 	}
 
 	json_object_unref(obj);
@@ -487,6 +504,11 @@ teams_oauth_refresh_services(TeamsAccount *sa)
 gboolean
 teams_oauth_refresh_token(TeamsAccount *sa)
 {
+	if (sa->wam_active) {
+		// WAM broker manages refresh internally; re-acquire via script
+		teams_do_wam_login(sa);
+		return FALSE;
+	}
 	teams_oauth_refresh_token_for_scope(sa, TEAMS_OAUTH_SCOPE, teams_oauth_with_code_cb);
 	teams_oauth_refresh_services(sa);
 
@@ -688,16 +710,6 @@ teams_devicecode_login_poll(gpointer user_data)
 	purple_http_request_set_cookie_jar(request, sa->cookie_jar);
 	purple_http_request_set_method(request, "POST");
 	purple_http_request_header_set(request, "Content-Type", "application/x-www-form-urlencoded");
-	purple_http_request_header_set(request, "User-Agent", TEAMS_USER_AGENT);
-	purple_http_request_header_set(request, "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8");
-	purple_http_request_header_set(request, "Accept-Language", "en-US,en;q=0.5");
-	purple_http_request_header_set(request, "Connection", "keep-alive");
-	purple_http_request_header_set(request, "Upgrade-Insecure-Requests", "1");
-	purple_http_request_header_set(request, "Sec-Fetch-Dest", "document");
-	purple_http_request_header_set(request, "Sec-Fetch-Mode", "navigate");
-	purple_http_request_header_set(request, "Sec-Fetch-Site", "none");
-	purple_http_request_header_set(request, "Sec-Fetch-User", "?1");
-	purple_http_request_header_set(request, "Priority", "u=0, i");
 	purple_http_request_set_contents(request, postdata->str, postdata->len);
 
 	purple_http_request(pc, request, teams_devicecode_login_poll_cb, sa);
@@ -755,7 +767,7 @@ teams_devicecode_login_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *r
 		purple_notify_message(sa->pc, PURPLE_NOTIFY_MSG_INFO, _("Authorization Code"),
 			message, NULL, NULL, NULL);
 
-		if (g_strcmp0(purple_core_get_ui(), "spectrum") == 0) {
+		if (g_strcmp0(purple_core_get_ui(), "spectrum") == 0 || teams_ui_is_bitlbee()) {
 			purple_serv_got_im(sa->pc, "TeamsLogin", message, PURPLE_MESSAGE_RECV, time(NULL));
 		}
 		
@@ -794,8 +806,211 @@ teams_devicecode_login_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *r
 	json_object_unref(obj);
 }
 
+// ---------------------------------------------------------------------------
+// WAM (Windows Account Manager broker) — reads token file written by the
+// Windows-side teams-token-daemon.py (Task Scheduler, runs at logon).
+// Token file: C:\Users\<user>\AppData\Local\Temp\teams-token.json
+// WSL path:   /mnt/c/Users/<user>/AppData/Local/Temp/teams-token.json
+// No subprocess spawning — just a synchronous file read.
+// ---------------------------------------------------------------------------
+
 void
-teams_do_devicecode_login(TeamsAccount *sa) 
+teams_do_wam_login(TeamsAccount *sa)
+{
+	const gchar *username = purple_account_get_username(sa->account);
+
+	// Derive Windows username from UPN local-part (ilina@... → ilina)
+	const gchar *at = strchr(username, '@');
+	gchar *winuser = at ? g_strndup(username, (gsize)(at - username)) : g_strdup(username);
+	gchar *token_file = g_strdup_printf(
+		"/mnt/c/Users/%s/AppData/Local/Temp/teams-token.json", winuser);
+	g_free(winuser);
+
+	gchar *contents = NULL;
+	GError *error = NULL;
+
+	if (!g_file_get_contents(token_file, &contents, NULL, &error)) {
+		purple_debug_info("teams",
+			"WAM: token file not found (%s) — is teams-token-daemon running?\n",
+			token_file);
+		g_clear_error(&error);
+		g_free(token_file);
+		teams_do_devicecode_login(sa);
+		return;
+	}
+
+	JsonParser *parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, contents, -1, &error)) {
+		purple_debug_info("teams", "WAM: bad token JSON in %s\n", token_file);
+		g_clear_error(&error);
+		g_object_unref(parser);
+		g_free(contents);
+		g_free(token_file);
+		teams_do_devicecode_login(sa);
+		return;
+	}
+	g_free(contents);
+	g_free(token_file);
+
+	JsonObject *obj = json_node_get_object(json_parser_get_root(parser));
+	const gchar *access_token = json_object_get_string_member(obj, "access_token");
+	gint64 expires_at = json_object_get_int_member(obj, "expires_at");
+
+	// Reject if token has less than 60 seconds left
+	if (!access_token || !*access_token ||
+	    (expires_at > 0 && expires_at < (gint64)time(NULL) + 60)) {
+		purple_debug_info("teams",
+			"WAM: token file is stale (expires_at=%" G_GINT64_FORMAT ") — daemon may not be running\n",
+			expires_at);
+		g_object_unref(parser);
+		teams_do_devicecode_login(sa);
+		return;
+	}
+
+	purple_debug_info("teams",
+		"WAM: using token from file, expires in %" G_GINT64_FORMAT "s\n",
+		expires_at - (gint64)time(NULL));
+	purple_connection_update_progress(sa->pc, _("Authenticating (WAM)"), 1, 3);
+
+	if (sa->id_token) g_free(sa->id_token);
+	sa->id_token = g_strdup(access_token);
+	sa->wam_active = TRUE;
+
+	teams_login_get_api_skypetoken(sa, NULL, NULL, access_token);
+
+	g_object_unref(parser);
+}
+
+// ---------------------------------------------------------------------------
+// ROPC (password grant) — silent auth via 'pass' credential store
+// ---------------------------------------------------------------------------
+
+static void
+teams_ropc_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsAccount *sa = user_data;
+	JsonObject *obj;
+	const gchar *raw_response;
+	gsize response_len;
+
+	raw_response = purple_http_response_get_data(response, &response_len);
+	obj = json_decode_object(raw_response, response_len);
+
+	if (purple_http_response_is_successful(response) && obj &&
+	    json_object_has_member(obj, "access_token"))
+	{
+		// ROPC succeeded — treat exactly like a successful device-code auth
+		const gchar *id_token = json_object_get_string_member(obj, "access_token");
+		if (sa->id_token) g_free(sa->id_token);
+		sa->id_token = g_strdup(id_token);
+
+		if (json_object_has_member(obj, "refresh_token")) {
+			if (sa->refresh_token) g_free(sa->refresh_token);
+			sa->refresh_token = g_strdup(json_object_get_string_member(obj, "refresh_token"));
+			purple_account_set_remember_password(sa->account, TRUE);
+			teams_save_refresh_token_password(sa->account, sa->refresh_token);
+		}
+
+		gint64 expiresIn = json_object_get_int_member(obj, "expires_in");
+		if (expiresIn > 0) {
+			if (sa->refresh_token_timeout)
+				g_source_remove(sa->refresh_token_timeout);
+			sa->refresh_token_timeout = g_timeout_add_seconds(
+			    (guint)(expiresIn - 5), (GSourceFunc)teams_oauth_refresh_token, sa);
+		}
+
+		purple_debug_info("teams", "ROPC auth succeeded\n");
+		json_object_unref(obj);
+		teams_oauth_refresh_services(sa);
+		teams_login_get_api_skypetoken(sa, NULL, NULL, id_token);
+	} else {
+		// ROPC failed — fall back to WAM broker (device code as last resort)
+		const gchar *reason = "ROPC failed";
+		if (obj && json_object_has_member(obj, "error_description"))
+			reason = json_object_get_string_member(obj, "error_description");
+		purple_debug_info("teams", "ROPC failed (%s), falling back to WAM broker\n", reason);
+		if (obj) json_object_unref(obj);
+		teams_do_wam_login(sa);
+	}
+}
+
+// Read the first non-empty line from 'pass <entry>' stdout.
+// Returns a newly-allocated string, or NULL on failure. Caller must g_free().
+static gchar *
+teams_read_pass_entry(const gchar *entry)
+{
+	gchar *cmd = g_strdup_printf("pass %s 2>/dev/null", entry);
+	FILE *fp = popen(cmd, "r");
+	g_free(cmd);
+	if (!fp) return NULL;
+
+	gchar buf[512];
+	gchar *result = NULL;
+	if (fgets(buf, sizeof(buf), fp)) {
+		g_strchomp(buf);  // strip trailing newline/whitespace
+		if (*buf) result = g_strdup(buf);
+	}
+	pclose(fp);
+	return result;
+}
+
+void
+teams_do_ropc_login(TeamsAccount *sa)
+{
+	PurpleConnection *pc = sa->pc;
+	PurpleAccount *account = sa->account;
+	const gchar *tenant_host;
+	gchar *auth_url;
+	GString *postdata;
+	PurpleHttpRequest *request;
+
+	// Determine the pass entry name: account setting → account username
+	const gchar *pass_entry_pref = purple_account_get_string(account, "pass_entry", "");
+	const gchar *pass_entry = (pass_entry_pref && *pass_entry_pref)
+	    ? pass_entry_pref
+	    : purple_account_get_username(account);
+
+	gchar *user_password = teams_read_pass_entry(pass_entry);
+	if (!user_password) {
+		purple_debug_info("teams", "No pass entry '%s', trying WAM broker\n", pass_entry);
+		teams_do_wam_login(sa);
+		return;
+	}
+
+	purple_debug_info("teams", "Attempting ROPC auth for %s\n", purple_account_get_username(account));
+	purple_connection_update_progress(pc, _("Authenticating (ROPC)"), 1, 3);
+
+	tenant_host = teams_get_tenant_host(sa->tenant);
+	auth_url = g_strconcat("https://login.microsoftonline.com/", purple_url_encode(tenant_host),
+	                        "/oauth2/v2.0/token", NULL);
+
+	postdata = g_string_new(NULL);
+	g_string_append_printf(postdata, "grant_type=password&");
+	g_string_append_printf(postdata, "client_id=%s&", purple_url_encode(TEAMS_OAUTH_CLIENT_ID));
+	g_string_append_printf(postdata, "scope=%s&", purple_url_encode(TEAMS_OAUTH_SCOPE));
+	g_string_append_printf(postdata, "username=%s&",
+	    purple_url_encode(purple_account_get_username(account)));
+	g_string_append_printf(postdata, "password=%s", purple_url_encode(user_password));
+
+	memset(user_password, 0, strlen(user_password));  // wipe from memory
+	g_free(user_password);
+
+	request = purple_http_request_new(auth_url);
+	purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
+	purple_http_request_set_cookie_jar(request, sa->cookie_jar);
+	purple_http_request_set_method(request, "POST");
+	purple_http_request_header_set(request, "Content-Type", "application/x-www-form-urlencoded");
+	purple_http_request_set_contents(request, postdata->str, postdata->len);
+
+	purple_http_request(pc, request, teams_ropc_cb, sa);
+	purple_http_request_unref(request);
+
+	g_string_free(postdata, TRUE);
+	g_free(auth_url);
+}
+
+void
+teams_do_devicecode_login(TeamsAccount *sa)
 {
 	PurpleConnection *pc = sa->pc;
 	const gchar *tenant_host;
@@ -822,16 +1037,6 @@ teams_do_devicecode_login(TeamsAccount *sa)
 	purple_http_request_set_cookie_jar(request, sa->cookie_jar);
 	purple_http_request_set_method(request, "POST");
 	purple_http_request_header_set(request, "Content-Type", "application/x-www-form-urlencoded");
-	purple_http_request_header_set(request, "User-Agent", TEAMS_USER_AGENT);
-	purple_http_request_header_set(request, "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8");
-	purple_http_request_header_set(request, "Accept-Language", "en-US,en;q=0.5");
-	purple_http_request_header_set(request, "Connection", "keep-alive");
-	purple_http_request_header_set(request, "Upgrade-Insecure-Requests", "1");
-	purple_http_request_header_set(request, "Sec-Fetch-Dest", "document");
-	purple_http_request_header_set(request, "Sec-Fetch-Mode", "navigate");
-	purple_http_request_header_set(request, "Sec-Fetch-Site", "none");
-	purple_http_request_header_set(request, "Sec-Fetch-User", "?1");
-	purple_http_request_header_set(request, "Priority", "u=0, i");
 	purple_http_request_set_contents(request, postdata->str, postdata->len);
 
 	purple_http_request(pc, request, teams_devicecode_login_cb, sa);

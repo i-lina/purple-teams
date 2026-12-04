@@ -31,5 +31,7 @@ void teams_logout(TeamsAccount *sa);
 gboolean teams_oauth_refresh_token(TeamsAccount *sa);
 void teams_do_web_auth(TeamsAccount *sa);
 void teams_do_devicecode_login(TeamsAccount *sa);
+void teams_do_ropc_login(TeamsAccount *sa);
+void teams_do_wam_login(TeamsAccount *sa);
 
 #endif /* TEAMS_LOGIN_H */
