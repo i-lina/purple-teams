@@ -2429,7 +2429,12 @@ teams_show_im_info(TeamsAccount *sa, const gchar *who, const gchar *convname)
 	TeamsBuddy *sbuddy = NULL;
 
 	imconv = purple_conversations_find_im_with_account(who, sa->account);
-	if (!imconv) return;
+	if (!imconv) {
+		/* No prior messages this session — create the conversation so
+		 * we have somewhere to write the info. */
+		imconv = purple_im_conversation_new(sa->account, who);
+		if (!imconv) return;
+	}
 	conv = PURPLE_CONVERSATION(imconv);
 
 	purple_conversation_write_system_message(conv,
