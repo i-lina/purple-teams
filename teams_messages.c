@@ -2367,8 +2367,12 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
 }
 
 
+static void teams_write_info_line(PurpleConversation *conv, const gchar *label, const gchar *value);
+static void teams_show_im_info(TeamsAccount *sa, const gchar *who, const gchar *convname);
+static void teams_show_chat_info(TeamsAccount *sa, PurpleChatConversation *chatconv);
+
 gint
-teams_chat_send(PurpleConnection *pc, gint id, 
+teams_chat_send(PurpleConnection *pc, gint id,
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 PurpleMessage *msg)
 {
@@ -2392,6 +2396,13 @@ const gchar *message, PurpleMessageFlags flags)
 			return -1;
 		}
 
+	// Intercept /info to show buffer metadata inline.
+	if (message && g_ascii_strncasecmp(message, "/info", 5) == 0 &&
+	    (message[5] == '\0' || g_ascii_isspace((guchar)message[5]))) {
+		teams_show_chat_info(sa, chatconv);
+		return 1;
+	}
+
 	teams_send_message(sa, chatname, message);
 
 	purple_serv_got_chat_in(pc, id, sa->username, PURPLE_MESSAGE_SEND, message, time(NULL));
@@ -2399,8 +2410,111 @@ const gchar *message, PurpleMessageFlags flags)
 	return 1;
 }
 
+static void
+teams_write_info_line(PurpleConversation *conv, const gchar *label, const gchar *value)
+{
+	gchar *text;
+	if (!value || !*value) return;
+	text = g_strdup_printf("  %-12s %s", label, value);
+	purple_conversation_write_system_message(conv, text, PURPLE_MESSAGE_NO_LOG);
+	g_free(text);
+}
+
+static void
+teams_show_im_info(TeamsAccount *sa, const gchar *who, const gchar *convname)
+{
+	PurpleIMConversation *imconv;
+	PurpleConversation *conv;
+	PurpleBuddy *buddy;
+	TeamsBuddy *sbuddy = NULL;
+
+	imconv = purple_conversations_find_im_with_account(who, sa->account);
+	if (!imconv) return;
+	conv = PURPLE_CONVERSATION(imconv);
+
+	purple_conversation_write_system_message(conv,
+		"\xe2\x94\x80\xe2\x94\x80 Teams Buffer Info \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80",
+		PURPLE_MESSAGE_NO_LOG);
+
+	teams_write_info_line(conv, "Nick      :", who);
+
+	buddy = purple_blist_find_buddy(sa->account, who);
+	if (buddy) {
+		sbuddy = purple_buddy_get_protocol_data(buddy);
+	}
+
+	if (sbuddy) {
+		if (sbuddy->skypename && *sbuddy->skypename)
+			teams_write_info_line(conv, "MRI       :", sbuddy->skypename);
+		if (sbuddy->fullname && *sbuddy->fullname)
+			teams_write_info_line(conv, "Full Name :", sbuddy->fullname);
+		if (sbuddy->tenant && *sbuddy->tenant)
+			teams_write_info_line(conv, "Tenant    :", sbuddy->tenant);
+		if (sbuddy->user_type && *sbuddy->user_type)
+			teams_write_info_line(conv, "User Type :", sbuddy->user_type);
+	}
+
+	if (convname && *convname)
+		teams_write_info_line(conv, "Thread    :", convname);
+
+	purple_conversation_write_system_message(conv,
+		"\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80",
+		PURPLE_MESSAGE_NO_LOG);
+}
+
+static void
+teams_show_chat_info(TeamsAccount *sa, PurpleChatConversation *chatconv)
+{
+	PurpleConversation *conv = PURPLE_CONVERSATION(chatconv);
+	const gchar *chatname = purple_conversation_get_data(conv, "chatname");
+	const gchar *display_name = purple_conversation_get_name(conv);
+	const gchar *topic = purple_chat_conversation_get_topic(chatconv);
+	guint n_members;
+	gchar *tmp;
+
+	if (!chatname) chatname = display_name;
+
+	purple_conversation_write_system_message(conv,
+		"\xe2\x94\x80\xe2\x94\x80 Teams Buffer Info \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80",
+		PURPLE_MESSAGE_NO_LOG);
+
+	teams_write_info_line(conv, "Channel   :", display_name);
+	teams_write_info_line(conv, "Thread    :", chatname);
+
+	if (chatname) {
+		const gchar *type_str = NULL;
+		if (g_str_has_prefix(chatname, "19:meeting_"))
+			type_str = "Meeting";
+		else if (strstr(chatname, "@thread.v2") || strstr(chatname, "@thread.skype"))
+			type_str = "Group Chat";
+		else if (strstr(chatname, "@unq.gbl.spaces"))
+			type_str = "1:1 Chat";
+		if (type_str)
+			teams_write_info_line(conv, "Type      :", type_str);
+
+		if (g_str_has_prefix(chatname, "19:meeting_")) {
+			tmp = g_strconcat("https://teams.microsoft.com/l/meetup-join/",
+				purple_url_encode(chatname), "/0", NULL);
+			teams_write_info_line(conv, "Join URL  :", tmp);
+			g_free(tmp);
+		}
+	}
+
+	if (topic && *topic)
+		teams_write_info_line(conv, "Topic     :", topic);
+
+	n_members = (guint) g_list_length(purple_conv_chat_get_users(chatconv));
+	tmp = g_strdup_printf("%u", n_members);
+	teams_write_info_line(conv, "Members   :", tmp);
+	g_free(tmp);
+
+	purple_conversation_write_system_message(conv,
+		"\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80",
+		PURPLE_MESSAGE_NO_LOG);
+}
+
 gint
-teams_send_im(PurpleConnection *pc, 
+teams_send_im(PurpleConnection *pc,
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 PurpleMessage *msg)
 {
@@ -2447,6 +2561,13 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
 		} else {
 			teams_initiate_chat(sa, who, TRUE, "/reload");
 		}
+		return 1;
+	}
+
+	// Intercept /info to show buffer metadata inline.
+	if (message && g_ascii_strncasecmp(message, "/info", 5) == 0 &&
+	    (message[5] == '\0' || g_ascii_isspace((guchar)message[5]))) {
+		teams_show_im_info(sa, who, convname);
 		return 1;
 	}
 
