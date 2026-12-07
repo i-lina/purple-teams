@@ -1017,7 +1017,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					}
 					
 				} else {
-					purple_serv_got_im(sa->pc, from, html, PURPLE_MESSAGE_RECV, composetimestamp);
+					purple_serv_got_im(sa->pc, modified_convbuddyname, html, PURPLE_MESSAGE_RECV, composetimestamp);
 				}
 				g_free(html);
 			}
