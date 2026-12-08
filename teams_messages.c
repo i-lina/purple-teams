@@ -2430,8 +2430,9 @@ teams_show_im_info(TeamsAccount *sa, const gchar *who, const gchar *convname)
 
 	imconv = purple_conversations_find_im_with_account(who, sa->account);
 	if (!imconv) {
-		/* No prior messages this session — create the conversation so
-		 * we have somewhere to write the info. */
+		/* Buffer already exists in weechat (tbuf opens it immediately on connect).
+		 * BitlBee's create_conversation finds that buffer by nick name and reuses
+		 * it — no new buffer creation, no focus switch. */
 		imconv = purple_im_conversation_new(sa->account, who);
 		if (!imconv) return;
 	}
