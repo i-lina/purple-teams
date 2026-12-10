@@ -371,7 +371,23 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		chatname = teams_thread_url_to_name(conversationLink);
 		convname = g_strdup(chatname);
 	}
-	
+
+	/* Advance the per-conversation cursor for both live and history messages,
+	 * including resources handled by an early-return branch below. Use the same
+	 * collapsed thread name that /reload passes to the history endpoint. */
+	if (convname && *convname) {
+		gchar *cursor_name = g_strdup(convname);
+		GString *timestamp_key;
+		gint stored;
+		teams_clean_chat_name(sa, cursor_name);
+		timestamp_key = make_last_timestamp_setting(cursor_name);
+		stored = purple_account_get_int(sa->account, timestamp_key->str, 0);
+		if (composetimestamp > stored)
+			purple_account_set_int(sa->account, timestamp_key->str, composetimestamp);
+		g_string_free(timestamp_key, TRUE);
+		g_free(cursor_name);
+	}
+
 	if (chatname && !g_hash_table_lookup(sa->chat_to_buddy_lookup, chatname)
 			&& !strstr(chatname, "@unq.gbl.spaces") && !strstr(chatname, "@oneToOne.skype")) {
 		// This is a Thread/Group chat message
@@ -1549,39 +1565,74 @@ teams_get_thread_users(TeamsAccount *sa, const gchar *convname)
 	g_free(url);
 }
 
+typedef struct {
+	gchar *convname;
+	gint since;
+} TeamsConvHistoryContext;
+
+/* Avoid overlapping requests for the same conversation, which could otherwise
+ * replay the same batch before the first response advances its cursor. */
+static GHashTable *teams_conv_history_inflight;
+
 static void
 teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 {
-	gint since = GPOINTER_TO_INT(user_data);
+	TeamsConvHistoryContext *ctx = user_data;
 	JsonObject *obj;
 	JsonArray *messages;
 	gint index, length;
+	gint newest = ctx->since;
 	
-	if (node == NULL || json_node_get_node_type(node) != JSON_NODE_OBJECT)
-		return;
-	obj = json_node_get_object(node);
-	
-	messages = json_object_get_array_member(obj, "messages");
-	length = json_array_get_length(messages);
-	for(index = length - 1; index >= 0; index--)
-	{
-		JsonObject *message = json_array_get_object_element(messages, index);
-		const gchar *composetime = json_object_get_string_member(message, "composetime");
-		gint composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
-		
-		if (composetimestamp > since) {
-			process_message_resource(sa, message);
+	if (node != NULL && json_node_get_node_type(node) == JSON_NODE_OBJECT) {
+		obj = json_node_get_object(node);
+		messages = json_object_get_array_member(obj, "messages");
+		length = json_array_get_length(messages);
+		for(index = length - 1; index >= 0; index--)
+		{
+			JsonObject *message = json_array_get_object_element(messages, index);
+			const gchar *composetime = json_object_get_string_member(message, "composetime");
+			gint composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
+
+			if (composetimestamp > ctx->since) {
+				process_message_resource(sa, message);
+				newest = MAX(newest, composetimestamp);
+			}
 		}
 	}
+
+	/* Persist the history cursor so another /reload doesn't replay this batch. */
+	if (newest > ctx->since) {
+		GString *timestamp_key = make_last_timestamp_setting(ctx->convname);
+		gint stored = purple_account_get_int(sa->account, timestamp_key->str, 0);
+		if (newest > stored)
+			purple_account_set_int(sa->account, timestamp_key->str, newest);
+		g_string_free(timestamp_key, TRUE);
+	}
+	if (teams_conv_history_inflight)
+		g_hash_table_remove(teams_conv_history_inflight, ctx->convname);
+	g_free(ctx->convname);
+	g_free(ctx);
 }
 
 void
 teams_get_conversation_history_since(TeamsAccount *sa, const gchar *convname, gint since)
 {
 	gchar *url;
+	TeamsConvHistoryContext *ctx;
+
+	if (!teams_conv_history_inflight)
+		teams_conv_history_inflight = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+	if (g_hash_table_contains(teams_conv_history_inflight, convname))
+		return;
+	g_hash_table_insert(teams_conv_history_inflight, g_strdup(convname), GINT_TO_POINTER(1));
+
+	ctx = g_new0(TeamsConvHistoryContext, 1);
+	ctx->convname = g_strdup(convname);
+	ctx->since = since;
 	url = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages?startTime=%d000&pageSize=30&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent", purple_url_encode(convname), since);
 	
-	teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, teams_got_conv_history, GINT_TO_POINTER(since), TRUE);
+	teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, teams_got_conv_history, ctx, TRUE);
 	
 	g_free(url);
 }
@@ -2395,6 +2446,16 @@ const gchar *message, PurpleMessageFlags flags)
 		if (!chatname)
 			return -1;
 		}
+
+	// Reload only this Teams channel's unseen history. Persisting the cursor in
+	// teams_got_conv_history() makes subsequent requests incremental.
+	if (message && g_ascii_strncasecmp(message, "/reload", 7) == 0 &&
+	    (message[7] == '\0' || g_ascii_isspace((guchar)message[7]))) {
+		teams_get_conversation_history(sa, chatname);
+		purple_conversation_write_system_message(PURPLE_CONVERSATION(chatconv),
+			_("Reloading conversation history..."), PURPLE_MESSAGE_NO_LOG);
+		return 1;
+	}
 
 	// Intercept /info to show buffer metadata inline.
 	if (message && g_ascii_strncasecmp(message, "/info", 5) == 0 &&
