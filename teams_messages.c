@@ -34,6 +34,32 @@ static GString* make_last_timestamp_setting(const gchar *convname) {
 }
 
 static gchar *
+teams_mark_reply_quote(const gchar *message)
+{
+	GRegex *regex;
+	gchar *marked, *with_break;
+
+	if (message == NULL || *message == '\0')
+		return g_strdup(message ? message : "");
+
+	regex = g_regex_new("<blockquote[^>]*>", G_REGEX_CASELESS, 0, NULL);
+	if (regex == NULL)
+		return g_strdup(message);
+	marked = g_regex_replace(regex, message, -1, 0,
+	                         "<blockquote><font color=\"#9a9a9a\">&gt;&gt; ", 0, NULL);
+	g_regex_unref(regex);
+
+	regex = g_regex_new("</blockquote\\s*>", G_REGEX_CASELESS, 0, NULL);
+	if (regex == NULL)
+		return marked;
+	with_break = g_regex_replace(regex, marked, -1, 0,
+	                             "</font></blockquote><br/>", 0, NULL);
+	g_regex_unref(regex);
+	g_free(marked);
+	return with_break;
+}
+
+static gchar *
 teams_meify(const gchar *message, gint skypeemoteoffset)
 {
 	guint len;
@@ -666,6 +692,9 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			}
 			
 			if (html != NULL && *html) {
+				gchar *marked = teams_mark_reply_quote(html);
+				g_free(html);
+				html = marked;
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
 				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV, html, composetimestamp);
@@ -1020,6 +1049,9 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 				}
 				conv = PURPLE_CONVERSATION(imconv);
 				
+				gchar *marked = teams_mark_reply_quote(html);
+				g_free(html);
+				html = marked;
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
 				if (teams_is_user_self(sa, from)) {
