@@ -294,7 +294,7 @@ teams_sanitize_channel_name(const gchar *topic)
 }
 
 static void
-process_message_resource(TeamsAccount *sa, JsonObject *resource)
+process_message_resource(TeamsAccount *sa, JsonObject *resource, gboolean replay)
 {
 	const gchar *clientmessageid = NULL;
 	gchar clientmessageid_buf[32];  /* used when Teams sends clientmessageid as an integer */
@@ -312,6 +312,9 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 	JsonObject *properties = NULL;
 
 	g_return_if_fail(messagetype != NULL);
+	/* Old membership events must not change the live roster during replay. */
+	if (replay && g_str_has_prefix(messagetype, "ThreadActivity/"))
+		return;
 
 	messagetype_parts = g_strsplit(messagetype, "/", -1);
 
@@ -329,7 +332,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		}
 	}
 
-	if (clientmessageid && *clientmessageid && g_hash_table_contains(sa->sent_messages_hash, clientmessageid)) {
+	if (!replay && clientmessageid && *clientmessageid && g_hash_table_contains(sa->sent_messages_hash, clientmessageid)) {
 		/* We sent this message from this session — suppress the echo.
 		 * Use contains() not remove() so that duplicate deliveries (trouter
 		 * notification + history fetch arriving close together) are both
@@ -555,7 +558,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					if (swift_json == NULL || swift_attachments == NULL) {
 						// Couldn't process, dump the raw data
 						html = purple_markup_escape_text((gchar *)swift_data, swift_b64_len);
-						purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV, html, composetimestamp);
+						purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND | (replay ? PURPLE_MESSAGE_DELAYED : 0) : PURPLE_MESSAGE_RECV, html, composetimestamp);
 						g_free(html);
 					} else {
 						for(i = 0; i < len; i++) {
@@ -569,7 +572,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 								html = teams_jsonobj_to_string(content);
 							}
 					
-							purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV, html, composetimestamp);
+							purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND | (replay ? PURPLE_MESSAGE_DELAYED : 0) : PURPLE_MESSAGE_RECV, html, composetimestamp);
 							
 							g_free(html);
 						}
@@ -697,7 +700,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 				html = marked;
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
-				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV, html, composetimestamp);
+				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND | (replay ? PURPLE_MESSAGE_DELAYED : 0) : PURPLE_MESSAGE_RECV, html, composetimestamp);
 				
 				g_free(html);
 			}
@@ -1058,7 +1061,8 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					if (!g_str_has_prefix(html, "?OTR")) {
 						PurpleMessage *msg;
 						
-						msg = purple_message_new_outgoing(modified_convbuddyname, html, PURPLE_MESSAGE_SEND);
+						msg = purple_message_new_outgoing(modified_convbuddyname, html,
+							replay ? PURPLE_MESSAGE_DELAYED : 0);
 						purple_message_set_time(msg, composetimestamp);
 						purple_conversation_write_message(conv, msg);
 						purple_message_destroy(msg);
@@ -1252,7 +1256,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		g_free(convbuddyname);
 	}
 	
-	if (conv != NULL) {
+	if (conv != NULL && !replay) {
 		const gchar *id = json_object_get_string_member(resource, "id");
 		
 		g_free(purple_conversation_get_data(conv, "last_teams_id"));
@@ -1442,7 +1446,7 @@ teams_process_event_message(TeamsAccount *sa, JsonObject *message)
 	
 	if (purple_strequal(resourceType, "NewMessage"))
 	{
-		process_message_resource(sa, resource);
+		process_message_resource(sa, resource, FALSE);
 	} else if (purple_strequal(resourceType, "UserPresence"))
 	{
 		process_userpresence_resource(sa, resource);
@@ -1458,7 +1462,7 @@ teams_process_event_message(TeamsAccount *sa, JsonObject *message)
 	} else if (purple_strequal(resourceType, "MessageUpdate"))
 	{
 		//Message edited
-		process_message_resource(sa, resource);
+		process_message_resource(sa, resource, FALSE);
 	} else {
 		purple_debug_info("teams", "Unknown resourceType '%s'\n", resourceType);
 	}
@@ -1586,15 +1590,77 @@ teams_got_thread_users(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 	g_slist_free_full(users_to_fetch, g_free);
 }
 
+/* Use the outgoing-message path so BitlBee relays this local output to IRC. */
+static void
+teams_write_local_reply(PurpleConversation *conv, const gchar *text)
+{
+	PurpleMessage *msg = purple_message_new_outgoing(
+		purple_conversation_get_name(conv), text, PURPLE_MESSAGE_NO_LOG | PURPLE_MESSAGE_DELAYED);
+	purple_conversation_write_message(conv, msg);
+	purple_message_destroy(msg);
+}
+
+static void
+teams_show_thread_users(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+{
+	gchar *chatname = user_data;
+	PurpleChatConversation *chat = purple_conversations_find_chat_with_account(chatname, sa->account);
+	PurpleConversation *conv = chat ? PURPLE_CONVERSATION(chat) : NULL;
+	JsonArray *members = NULL;
+
+	g_free(chatname);
+	if (!conv)
+		return;
+	if (node && JSON_NODE_HOLDS_OBJECT(node)) {
+		JsonObject *response = json_node_get_object(node);
+		JsonNode *member_list = json_object_get_member(response, "members");
+		if (member_list && JSON_NODE_HOLDS_ARRAY(member_list))
+			members = json_node_get_array(member_list);
+	}
+	if (!members) {
+		teams_write_local_reply(conv, _("Teams could not return the participant list."));
+		return;
+	}
+
+	guint length = json_array_get_length(members);
+	gchar *heading = g_strdup_printf(_("Teams participants (%u)"), length);
+	teams_write_local_reply(conv, heading);
+	g_free(heading);
+	for (guint i = 0; i < length; i++) {
+		JsonObject *member = json_array_get_object_element(members, i);
+		if (!member)
+			continue;
+		const gchar *name = json_object_get_string_member(member, "friendlyName");
+		if (!name || !*name)
+			name = json_object_get_string_member(member, "friendlyname");
+		const gchar *link = json_object_get_string_member(member, "userLink");
+		const gchar *id = link ? teams_contact_url_to_name(link) : NULL;
+		link = json_object_get_string_member(member, "linkedMri");
+		if (!id && link)
+			id = teams_contact_url_to_name(link);
+		PurpleBuddy *buddy = id ? purple_blist_find_buddy(sa->account, id) : NULL;
+		if ((!name || !*name || g_str_has_prefix(name, "orgid:")) && buddy)
+			name = purple_buddy_get_alias(buddy);
+		if (!name || !*name)
+			name = id ? id : _("Unknown participant");
+		gchar *line = g_markup_escape_text(name, -1);
+		teams_write_local_reply(conv, line);
+		g_free(line);
+	}
+}
+
+static void
+teams_request_thread_users(TeamsAccount *sa, const gchar *convname, TeamsProxyCallbackFunc callback)
+{
+	gchar *url = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/threads/%s?view=msnp24Equivalent", purple_url_encode(convname));
+	teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, callback, g_strdup(convname), TRUE);
+	g_free(url);
+}
+
 void
 teams_get_thread_users(TeamsAccount *sa, const gchar *convname)
 {
-	gchar *url;
-	url = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/threads/%s?view=msnp24Equivalent", purple_url_encode(convname));
-	
-	teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, teams_got_thread_users, g_strdup(convname), TRUE);
-	
-	g_free(url);
+	teams_request_thread_users(sa, convname, teams_got_thread_users);
 }
 
 typedef struct {
@@ -1626,7 +1692,7 @@ teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 			gint composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
 
 			if (composetimestamp > ctx->since) {
-				process_message_resource(sa, message);
+				process_message_resource(sa, message, FALSE);
 				newest = MAX(newest, composetimestamp);
 			}
 		}
@@ -1675,6 +1741,159 @@ teams_get_conversation_history(TeamsAccount *sa, const gchar *convname)
 	GString *timestamp_key = make_last_timestamp_setting(convname);
 	teams_get_conversation_history_since(sa, convname, purple_account_get_int(sa->account, timestamp_key->str, 0));
 	g_string_free(timestamp_key, TRUE);
+}
+
+typedef struct {
+	gchar *thread;
+	gchar *im_buddy;
+	gchar *nonce;
+	GPtrArray *messages;
+	GHashTable *message_ids;
+	GHashTable *pages;
+	gint64 deadline;
+} TeamsFullHistory;
+
+static void teams_fetch_history_page(TeamsAccount *sa, TeamsFullHistory *history, const gchar *path);
+
+static void
+teams_finish_full_history(TeamsAccount *sa, TeamsFullHistory *history, gboolean success)
+{
+	PurpleConversation *conv = NULL;
+	if (history->im_buddy) {
+		PurpleIMConversation *im = purple_conversations_find_im_with_account(history->im_buddy, sa->account);
+		if (!im && success)
+			im = purple_im_conversation_new(sa->account, history->im_buddy);
+		if (im)
+			conv = PURPLE_CONVERSATION(im);
+	} else {
+		PurpleChatConversation *chat = purple_conversations_find_chat_with_account(history->thread, sa->account);
+		if (chat)
+			conv = PURPLE_CONVERSATION(chat);
+	}
+
+	if (conv && g_get_monotonic_time() < history->deadline) {
+		gchar *marker = g_strdup_printf("teams-history-%s %s", success ? "ready" : "failed", history->nonce);
+		teams_write_local_reply(conv, marker);
+		g_free(marker);
+		if (success) {
+			gint newest = 0;
+			for (guint i = history->messages->len; i > 0; i--) {
+				JsonObject *message = g_ptr_array_index(history->messages, i - 1);
+				const gchar *composetime = json_object_get_string_member(message, "composetime");
+				if (composetime)
+					newest = MAX(newest, (gint)purple_str_to_time(composetime, TRUE, NULL, NULL, NULL));
+				process_message_resource(sa, message, TRUE);
+			}
+			GString *key = make_last_timestamp_setting(history->thread);
+			if (newest > purple_account_get_int(sa->account, key->str, 0))
+				purple_account_set_int(sa->account, key->str, newest);
+			g_string_free(key, TRUE);
+		}
+	}
+	g_hash_table_unref(history->pages);
+	g_hash_table_unref(history->message_ids);
+	g_ptr_array_unref(history->messages);
+	g_free(history->thread);
+	g_free(history->im_buddy);
+	g_free(history->nonce);
+	g_free(history);
+}
+
+static void
+teams_got_full_history_page(TeamsAccount *sa, JsonNode *node, gpointer data)
+{
+	TeamsFullHistory *history = data;
+	if (!node || !JSON_NODE_HOLDS_OBJECT(node) || g_get_monotonic_time() >= history->deadline) {
+		teams_finish_full_history(sa, history, FALSE);
+		return;
+	}
+	JsonObject *response = json_node_get_object(node);
+	JsonNode *list = json_object_get_member(response, "messages");
+	if (!list || !JSON_NODE_HOLDS_ARRAY(list)) {
+		teams_finish_full_history(sa, history, FALSE);
+		return;
+	}
+
+	JsonArray *messages = json_node_get_array(list);
+	for (guint i = 0; i < json_array_get_length(messages); i++) {
+		JsonObject *message = json_array_get_object_element(messages, i);
+		if (!message)
+			continue;
+		const gchar *id = json_object_get_string_member(message, "id");
+		if (id && *id && !g_hash_table_add(history->message_ids, g_strdup(id)))
+			continue;
+		g_ptr_array_add(history->messages, json_object_ref(message));
+	}
+
+	JsonNode *metadata_node = json_object_get_member(response, "_metadata");
+	JsonObject *metadata = metadata_node && JSON_NODE_HOLDS_OBJECT(metadata_node)
+		? json_node_get_object(metadata_node) : NULL;
+	const gchar *link = metadata && json_object_has_member(metadata, "backwardLink")
+		? json_object_get_string_member(metadata, "backwardLink") : NULL;
+	if (!link || !*link || json_array_get_length(messages) == 0) {
+		teams_finish_full_history(sa, history, TRUE);
+		return;
+	}
+
+	/* Continuation URLs must stay on the same authenticated endpoint. */
+	const gchar *origin = "https://" TEAMS_CONTACTS_HOST "/";
+	if (g_str_has_prefix(link, origin))
+		link += strlen(origin) - 1;
+	gchar *prefix = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages?",
+		purple_url_encode(history->thread));
+	gboolean valid = g_ascii_strncasecmp(link, prefix, strlen(prefix)) == 0;
+	g_free(prefix);
+	if (!valid || g_hash_table_contains(history->pages, link)) {
+		teams_finish_full_history(sa, history, FALSE);
+		return;
+	}
+
+	teams_fetch_history_page(sa, history, link);
+}
+
+static void
+teams_full_history_invalid_json(TeamsAccount *sa, const gchar *body, gssize len, gpointer data)
+{
+	teams_finish_full_history(sa, data, FALSE);
+}
+
+static void
+teams_fetch_history_page(TeamsAccount *sa, TeamsFullHistory *history, const gchar *path)
+{
+	g_hash_table_add(history->pages, g_strdup(path));
+	TeamsConnection *conn = teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL,
+		TEAMS_CONTACTS_HOST, path, NULL, teams_got_full_history_page, history, TRUE);
+	if (conn)
+		conn->error_callback = teams_full_history_invalid_json;
+	else
+		teams_finish_full_history(sa, history, FALSE);
+}
+
+static const gchar *
+teams_full_history_nonce(const gchar *message)
+{
+	const gchar *prefix = "/reload full ";
+	if (!message || !g_str_has_prefix(message, prefix))
+		return NULL;
+	const gchar *nonce = message + strlen(prefix);
+	return strlen(nonce) == 32 && strspn(nonce, "0123456789abcdef") == 32 ? nonce : NULL;
+}
+
+static void
+teams_reload_full_history(TeamsAccount *sa, const gchar *thread, const gchar *buddy, const gchar *nonce)
+{
+	TeamsFullHistory *history = g_new0(TeamsFullHistory, 1);
+	history->thread = g_strdup(thread);
+	history->im_buddy = g_strdup(buddy);
+	history->nonce = g_strdup(nonce);
+	history->messages = g_ptr_array_new_with_free_func((GDestroyNotify)json_object_unref);
+	history->message_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	history->pages = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	history->deadline = g_get_monotonic_time() + 110 * G_TIME_SPAN_SECOND;
+
+	gchar *url = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages?startTime=0&pageSize=100&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent", purple_url_encode(thread));
+	teams_fetch_history_page(sa, history, url);
+	g_free(url);
 }
 
 static void
@@ -2479,6 +2698,16 @@ const gchar *message, PurpleMessageFlags flags)
 			return -1;
 		}
 
+	const gchar *nonce = teams_full_history_nonce(message);
+	if (nonce) {
+		teams_reload_full_history(sa, chatname, NULL, nonce);
+		return 1;
+	}
+	if (g_strcmp0(message, "/reload members") == 0) {
+		teams_request_thread_users(sa, chatname, teams_show_thread_users);
+		return 1;
+	}
+
 	// Reload only this Teams channel's unseen history. Persisting the cursor in
 	// teams_got_conv_history() makes subsequent requests incremental.
 	if (message && g_ascii_strncasecmp(message, "/reload", 7) == 0 &&
@@ -2648,6 +2877,15 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
 	//convname should be like
 	//19:{guid of user1}_{guid of user2}@unq.gpl.spaces
 	
+	const gchar *nonce = teams_full_history_nonce(message);
+	if (nonce) {
+		if (convname)
+			teams_reload_full_history(sa, convname, who, nonce);
+		else
+			teams_initiate_chat(sa, who, TRUE, message);
+		return 1;
+	}
+
 	// Intercept /reload before the convname check so it works even for contacts
 	// whose thread ID isn't in the lookup table yet.  When convname is known,
 	// fetch history directly.  When it's unknown, pass "/reload" as the pending
@@ -2740,7 +2978,12 @@ teams_created_chat(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 	if (!errorCode && convname != NULL && initial_message_copy && *initial_message_copy) {
 		process_thread_resource(sa, obj);
 
-		if (g_strcmp0(initial_message_copy, "/reload") == 0) {
+		const gchar *nonce = teams_full_history_nonce(initial_message_copy);
+		if (nonce) {
+			const gchar *buddy = g_hash_table_lookup(sa->chat_to_buddy_lookup, convname);
+			if (buddy)
+				teams_reload_full_history(sa, convname, buddy, nonce);
+		} else if (g_strcmp0(initial_message_copy, "/reload") == 0) {
 			// Sentinel from teams_send_im: thread was unknown, now resolved.
 			// Fetch history instead of delivering the text to the contact.
 			teams_get_conversation_history(sa, convname);
